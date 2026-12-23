@@ -1155,3 +1155,64 @@ body > .badge-retractor.ytt-floating-retractor::after {
     visibility: visible !important;
     pointer-events: none;
 }
+
+/* 2.0.32: YouTube's grouped sidebar layout */
+.ytt-grouped-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px 4px 16px;
+}
+.ytt-grouped-title {
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--yt-spec-text-primary, inherit);
+}
+.ytt-group:has(#expander-collapser-button[aria-expanded="true"]) #section-items-wrapper,
+.ytt-group:has(#expander-collapser-button[aria-expanded="true"]) #section-items {
+    overflow: visible;
+}
+/* 2.0.33: the list is a grid item, so without this long channel names stretch it past the sidebar */
+.ytt-group #section-items {
+    min-width: 0;
+}
+/* 2.0.33: size the tab picker to its tab names instead of a fixed 128 x 192 box */
+.badge-menu.ytt-tab-picker {
+    width: max-content;
+    min-width: 220px;
+    max-width: min(380px, calc(100vw - 16px));
+    height: auto;
+    max-height: min(560px, calc(100vh - 90px));
+}
+.ytt-tab-picker .menu-head { flex-shrink: 0; }
+.ytt-tab-picker .menu-body {
+    min-height: 0;
+    padding: 8px 12px;
+    scrollbar-gutter: stable;
+}
+.ytt-tab-picker .tab-selector {
+    padding: 4px 8px 4px 28px;
+    margin-bottom: 2px;
+    font-size: 13px;
+}
+/* Bold text on hover would change the width of the whole flyout */
+.ytt-tab-picker .tab-selector:hover { font-weight: normal; }
+/* 2.0.34: the tab picker and the button that opens it are dark in both themes, so their icons are always white */
+body > .badge-retractor.ytt-floating-retractor { background: #212121; }
+body .badge-menu.ytt-tab-picker .badge-menu-btn,
+body > .badge-retractor.ytt-floating-retractor::after {
+    filter: brightness(0) invert(1) !important;
+    opacity: 1 !important;
+}
+body .badge-menu.ytt-tab-picker .badge-menu-btn:hover {
+    filter: brightness(0) invert(1) opacity(0.78) !important;
+}
+.ytt-light-theme .ytt-grouped-title { color: #0f0f0f; }
+.ytt-dark-theme .ytt-grouped-title { color: #f1f1f1; }
+
+/* 2.0.36: YouTube's own list is hidden, ours is shown next to it. Also the channel in the subscription chooser */
+.ytt-hidden { display: none !important; }
+.ytt-list { position: relative; min-width: 0; }
+.ytt-placeholder { display: flex; align-items: center; gap: 14px; max-width: 256px; padding: 8px 12px; font-size: 14px; color: var(--yt-spec-text-primary, #fff); }
+.ytt-placeholder img { width: 24px; height: 24px; border-radius: 50%; }
+.ytt-group:has(#expander-collapser-button[aria-expanded="false"]) :is(.ytt-list, .badge-header) { display: none; }

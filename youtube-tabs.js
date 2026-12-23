@@ -16,6 +16,235 @@ var helpMenu = null;
 var subscriptionWidgetPromise = null;
 
 var tabNodes = [];
+// ---------------------------------------------------------------------------
+// Automatic backups (2.0.30)
+// The tabs live in youtube.com's localStorage, which can be emptied by clearing
+// site data, cookie cleaners, containers or profile changes. Copies are kept in
+// the extension's own storage, which survives all of those.
+//   ytt_mirror  : the latest copy of the configuration (or {empty:true} if the
+//                 user deliberately deleted every tab)
+//   ytt_backups : snapshots, newest first (daily, update, before-restore)
+// ---------------------------------------------------------------------------
+const yttBackup = {
+    storage: (function() {
+        try {
+            if (typeof browser !== "undefined" && browser.storage && browser.storage.local) return browser.storage.local;
+            if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) return chrome.storage.local;
+        } catch (e) {}
+        return null;
+    })(),
+    saveTimer: null,
+    bmTimer: null,
+    // 2.0.31: second copy in the browser's bookmarks (written by background.js), which clearing site data cannot remove.
+    async bm(message) {
+        try { return await browser.runtime.sendMessage(message); } catch (e) { return null; }
+    },
+    bmWrite(kind, badges, tabs, version) {
+        if (!this.hasContent(badges, tabs)) return Promise.resolve(null);
+        return this.bm({ type: "ytt-bk-write", kind, snapshot: this.makeSnapshot(badges, tabs, kind, version) });
+    },
+    // Newest-first list of every copy we can find: extension storage and bookmarks.
+    async allCopies() {
+        const out = [];
+        const stored = await this.read();
+        if (stored.ytt_mirror && this.hasContent(stored.ytt_mirror.badges, stored.ytt_mirror.tabs))
+            out.push({ source: "storage", time: stored.ytt_mirror.saved || 0, reason: "latest", badges: stored.ytt_mirror.badges, tabs: stored.ytt_mirror.tabs,
+                tabCount: this.countTabs(stored.ytt_mirror.tabs), channelCount: Object.keys(stored.ytt_mirror.badges || {}).length });
+        (stored.ytt_backups || []).filter(b => this.hasContent(b.badges, b.tabs)).forEach(b => out.push(Object.assign({ source: "storage" }, b)));
+        const r = await this.bm({ type: "ytt-bk-list" });
+        if (r && r.ok) r.list.forEach(m => out.push({ source: "bookmark", id: m.id, time: m.time, reason: m.kind, version: m.version, tabCount: m.tabCount, channelCount: m.channelCount }));
+        return out.sort((a, b) => (b.time || 0) - (a.time || 0));
+    },
+    async materialize(copy) {
+        if (copy.badges && copy.tabs) return copy;
+        const r = await this.bm({ type: "ytt-bk-get", id: copy.id });
+        if (r && r.ok && this.hasContent(r.badges, r.tabs)) return Object.assign({}, copy, { badges: r.badges, tabs: r.tabs });
+        return null;
+    },
+    KEEP: { daily: 7, update: 5, other: 5 },
+
+    hasContent(badges, tabs) {
+        return Object.keys(tabs || {}).some(id => tabs[id] && typeof tabs[id] === "object");
+    },
+    clone(value) { return JSON.parse(JSON.stringify(value || {})); },
+    today() {
+        const d = new Date();
+        return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+    },
+    countTabs(tabs) { return Object.keys(tabs || {}).filter(id => tabs[id] && typeof tabs[id] === "object").length; },
+    describe(snapshot) {
+        const when = new Date(snapshot.time).toLocaleString();
+        const kind = snapshot.reason === "daily" ? "Daily backup"
+            : snapshot.reason === "update" ? "Update to " + snapshot.version
+            : snapshot.reason === "restore" ? "Before a restore"
+            : snapshot.reason === "latest" ? "Latest copy"
+            : "Backup";
+        return `${when} - ${kind}${snapshot.source === "bookmark" ? " [bookmarks]" : ""} (${snapshot.tabCount} tabs, ${snapshot.channelCount} channels)`;
+    },
+    async read() {
+        if (!this.storage) return {};
+        try { return (await this.storage.get(["ytt_mirror", "ytt_backups"])) || {}; }
+        catch (e) { console.warn("[Youtube Tabs] Backup storage unavailable:", e); return {}; }
+    },
+    async write(values) {
+        if (!this.storage) return;
+        try { await this.storage.set(values); }
+        catch (e) { console.warn("[Youtube Tabs] Could not write backup:", e); }
+    },
+    prune(list) {
+        const counts = { daily: 0, update: 0, other: 0 };
+        return list.filter(snapshot => {
+            const bucket = snapshot.reason === "daily" ? "daily" : snapshot.reason === "update" ? "update" : "other";
+            counts[bucket]++;
+            return counts[bucket] <= this.KEEP[bucket];
+        });
+    },
+    makeSnapshot(badges, tabs, reason, version) {
+        return {
+            time: Date.now(), day: this.today(), reason, version: version || null,
+            badges: this.clone(badges), tabs: this.clone(tabs),
+            tabCount: this.countTabs(tabs), channelCount: Object.keys(badges || {}).length
+        };
+    },
+    // Take the daily snapshot (once a day) and the "update" snapshot (once per version).
+    async maybeBackup(badges, tabs, version, versionChanged) {
+        if (!this.storage || !this.hasContent(badges, tabs)) return;
+        const stored = await this.read();
+        const list = stored.ytt_backups || [];
+        const day = this.today();
+        let added = false;
+        if (versionChanged && !list.some(s => s.reason === "update" && s.version === version)) {
+            list.unshift(this.makeSnapshot(badges, tabs, "update", version)); added = true;
+        }
+        if (!list.some(s => s.reason === "daily" && s.day === day)) {
+            list.unshift(this.makeSnapshot(badges, tabs, "daily", version)); added = true;
+        }
+        if (added) await this.write({ ytt_backups: this.prune(list) });
+    },
+    // Called after every save: keep the latest copy current and make sure today's snapshot exists.
+    afterSave(app) {
+        clearTimeout(this.saveTimer);
+        this.saveTimer = setTimeout(async () => {
+            if (this.hasContent(app.badgeData, app.tabData)) {
+                await this.write({ ytt_mirror: { saved: Date.now(), version: app.version, badges: this.clone(app.badgeData), tabs: this.clone(app.tabData) } });
+                await this.maybeBackup(app.badgeData, app.tabData, app.version, false);
+                // Bookmark copy: at most one write every 20 seconds, always carrying the newest data.
+                clearTimeout(this.bmTimer);
+                this.bmTimer = setTimeout(() => {
+                    this.bmWrite("latest", app.badgeData, app.tabData, app.version);
+                    this.bmWrite("daily", app.badgeData, app.tabData, app.version);
+                }, 20000);
+            } else {
+                // Only a deliberate "delete the last tab" counts as "the user wants it empty". Any other empty state is never remembered.
+                const deliberate = app.yttDeliberateEmpty === true;
+                await this.write({ ytt_mirror: { empty: deliberate, deliberate, saved: Date.now() } });
+            }
+        }, 1500);
+    },
+    apply(badges, tabs) {
+        localStorage.setItem("ytt-badges", JSON.stringify(badges || {}));
+        localStorage.setItem("ytt-tabs", JSON.stringify(tabs || {}));
+    },
+    reloadWithNote(note) {
+        try { sessionStorage.setItem("ytt-restore-tried", String(Date.now())); sessionStorage.setItem("ytt-restored-note", note); } catch (e) {}
+        window.location.reload();
+    },
+    // At start-up with an empty configuration: restore the latest copy, unless the user cleared it on purpose.
+    async restoreIfEmpty() {
+        try { const t = Number(sessionStorage.getItem("ytt-restore-tried")); if (t && Date.now() - t < 60000) return false; } catch (e) {}
+        const stored = await this.read();
+        // Honoured only when the user really deleted their last tab (see tabData.delete); never for an accidental empty state.
+        if (stored.ytt_mirror && stored.ytt_mirror.empty === true && stored.ytt_mirror.deliberate === true) return false;
+        let source = null;
+        for (const copy of await this.allCopies()) {
+            const full = await this.materialize(copy);
+            if (full) { source = { badges: full.badges, tabs: full.tabs, note: "the " + this.describe(copy).replace(/ \(\d+ tabs.*$/, "") }; break; }
+        }
+        if (!source) return false;
+        console.warn("[Youtube Tabs] Tab configuration was empty; restoring from backup.");
+        this.apply(source.badges, source.tabs);
+        this.reloadWithNote(source.note);
+        return true;
+    },
+    async restoreSnapshot(snapshot, app) {
+        snapshot = await this.materialize(snapshot);
+        if (!snapshot) { alert("That backup could not be read."); return; }
+        await this.bmWrite("restore", app.badgeData, app.tabData, app.version);
+        const stored = await this.read();
+        const list = stored.ytt_backups || [];
+        if (this.hasContent(app.badgeData, app.tabData)) {
+            list.unshift(this.makeSnapshot(app.badgeData, app.tabData, "restore", app.version));
+            await this.write({ ytt_backups: this.prune(list) });
+        }
+        this.apply(snapshot.badges, snapshot.tabs);
+        await this.write({ ytt_mirror: { saved: Date.now(), version: app.version, badges: this.clone(snapshot.badges), tabs: this.clone(snapshot.tabs) } });
+        this.reloadWithNote("the backup from " + new Date(snapshot.time).toLocaleString());
+    },
+    showRestoredBanner() {
+        let note = null;
+        try { note = sessionStorage.getItem("ytt-restored-note"); sessionStorage.removeItem("ytt-restored-note"); } catch (e) {}
+        if (!note) return;
+        const banner = document.createElement("div");
+        Object.assign(banner.style, {
+            position: "fixed", top: "70px", left: "50%", transform: "translateX(-50%)", zIndex: "2147483000",
+            background: "#1f6f3f", color: "#fff", padding: "10px 16px", borderRadius: "8px", fontSize: "14px",
+            boxShadow: "0 4px 16px rgba(0,0,0,.5)", cursor: "pointer", maxWidth: "80vw"
+        });
+        banner.textContent = "Youtube Tabs restored your tabs from " + note + ". (Click to dismiss)";
+        banner.addEventListener("click", () => banner.remove());
+        document.body.appendChild(banner);
+        setTimeout(() => banner.remove(), 15000);
+    },
+    start(app) {
+        (async () => {
+            let reloading = false;
+            try {
+                if (!this.hasContent(app.badgeData, app.tabData)) {
+                    reloading = await this.restoreIfEmpty();
+                    if (!reloading) app.saveLocked = false;
+                } else {
+                    await this.maybeBackup(app.badgeData, app.tabData, app.version, app.versionChanged);
+                    await this.write({ ytt_mirror: { saved: Date.now(), version: app.version, badges: this.clone(app.badgeData), tabs: this.clone(app.tabData) } });
+                    await this.bmWrite("latest", app.badgeData, app.tabData, app.version);
+                    await this.bmWrite("daily", app.badgeData, app.tabData, app.version);
+                    if (app.versionChanged) await this.bmWrite("update", app.badgeData, app.tabData, app.version);
+                }
+            } catch (e) {
+                console.warn("[Youtube Tabs] Backup start-up check failed:", e);
+                app.saveLocked = false;
+            }
+            // After a restore the page reloads; the banner is shown by the reloaded page.
+            if (!reloading) this.showRestoredBanner();
+        })();
+    },
+    async renderList(container, app) {
+        if (!container) return;
+        const list = await this.allCopies();
+        container.replaceChildren();
+        const note = document.createElement("p");
+        note.style.textAlign = "center";
+        note.textContent = list.length
+            ? "Your tabs are backed up automatically, inside the add-on and as bookmarks (folder 'Youtube Tabs Backup' in Other Bookmarks), which clearing site data cannot remove. Pick one to restore it (your current tabs are saved first)."
+            : "No automatic backups yet. One is made as soon as you have tabs.";
+        container.appendChild(note);
+        list.forEach(snapshot => {
+            const row = document.createElement("div");
+            Object.assign(row.style, { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", padding: "4px 0" });
+            const label = document.createElement("span");
+            label.textContent = this.describe(snapshot);
+            const button = document.createElement("button");
+            button.type = "button";
+            button.textContent = "Restore";
+            Object.assign(button.style, { cursor: "pointer", padding: "2px 10px" });
+            button.addEventListener("click", () => {
+                if (confirm("Restore " + this.describe(snapshot) + "?\n\nYour current tabs will be saved as a backup first.")) this.restoreSnapshot(snapshot, app);
+            });
+            row.append(label, button);
+            container.appendChild(row);
+        });
+    }
+};
+
 var subLinkDict = JSON.parse(localStorage.getItem("subscription_links"));
 var subTabDict = JSON.parse(localStorage.getItem("subscription_tabs"));
 
@@ -23,31 +252,104 @@ var subTabDict = JSON.parse(localStorage.getItem("subscription_tabs"));
 var subProps = {};
 var grabbedTab = null;
 
-window.onload = function() {
-    let waitForGuide = setInterval(()=>{
-        // Get guide button, dispatch 'yt-guide-hover', causing the guide to load
-        let guideBtn = document.getElementById("guide-button");
-        if (!guideBtn) return;
-        else clearInterval(waitForGuide);
-        guideBtn.dispatchEvent(new CustomEvent("yt-guide-hover", { bubbles: true }));
+// YouTube's own objects, which carry the sidebar's data, are only reachable this way
+const yttPage = (element) => element?.wrappedJSObject || element;
 
-        let waitForSections = setInterval(()=>{
-            let guideSections = document.getElementsByTagName("ytd-guide-section-renderer");
-            if (guideSections.length < 2) return;
+// Tabs start closed. Which ones the user opened is remembered by background.js until the browser closes.
+const yttOpenTabs = {
+    ids: new Set(),
+    send(msg) {
+        try { return browser.runtime.sendMessage(msg).catch(() => null); }
+        catch (e) { return Promise.resolve(null); }
+    },
+    set(id, open) {
+        id = String(id);
+        if (open) this.ids.add(id);
+        else this.ids.delete(id);
+        this.send({ type: "ytt-open-set", id, open });
+    }
+};
+yttOpenTabs.ready = yttOpenTabs.send({ type: "ytt-open-list" }).then((ids) => { (ids || []).forEach((id) => yttOpenTabs.ids.add(id)); });
 
-            // Get the 'Show more' subscriptions button in the guide and click it, causing the subscriptions to load
-            // Ignore if not found. User might not have enough subscriptions for this button to render
-            let showMoreSubscriptions = guideSections[1].querySelector("#expander-item");
-            if (showMoreSubscriptions) showMoreSubscriptions.click();
-            clearInterval(waitForSections)
-
-            new TabManager();
-        }, 100)
-    }, 100)
+// Every entry in a sidebar section, including those behind 'Show more'
+function yttEntries(host) {
+    const data = yttPage(host)?.data;
+    const entries = [];
+    const collect = (items) => {
+        for (const item of Array.from(items || [])) {
+            if (item.guideCollapsibleEntryRenderer) collect(item.guideCollapsibleEntryRenderer.expandableItems);
+            const entry = item.guideEntryRenderer;
+            const text = entry?.formattedTitle;
+            const title = text?.simpleText || Array.from(text?.runs || []).map((run) => run.text).join("");
+            if (!title) continue;
+            const endpoint = entry.navigationEndpoint;
+            const url = String(endpoint?.commandMetadata?.webCommandMetadata?.url || endpoint?.browseEndpoint?.canonicalBaseUrl || "");
+            entries.push({
+                id: String(endpoint?.browseEndpoint?.browseId || url || title),
+                title: String(title),
+                // YouTube's own Music and Live entries link to channels too, but have an icon instead of a picture
+                channel: !!entry.thumbnail && /^\/(@|channel\/|c\/|user\/)/.test(url),
+                status: entry.badges?.liveBroadcasting ? 2 : /NEW_CONTENT/.test(entry.presentationStyle || "") ? 1 : 0,
+                entry
+            });
+        }
+    };
+    collect(data?.sectionItems || data?.items);
+    return entries;
 }
 
-// If the page has already loaded before our extension, fire immediately
-if (document.readyState === "complete") window.onload();
+// The sidebar section with the subscriptions: { host, list, entries, grouped }, or null while YouTube has not
+// drawn it yet. YouTube has two layouts: one where every group is a section of its own, and one where the
+// groups are collapsible.
+function yttFindSubscriptions() {
+    const guide = document.getElementById("guide-content");
+    if (!guide) return null;
+    const best = (selector, listSelector, grouped) => {
+        let result = null, most = 0;
+        guide.querySelectorAll(selector).forEach((host) => {
+            const list = host.querySelector(listSelector);
+            if (!list?.querySelector("ytd-guide-entry-renderer")) return;
+            const entries = yttEntries(host);
+            const count = entries.filter((entry) => entry.channel).length;
+            // The "You" group can hold one link to the user's own channel, so the longest list wins
+            if (count && count >= most) { most = count; result = { host, list, entries, grouped }; }
+        });
+        return result;
+    };
+    return best("ytd-guide-collapsible-section-entry-renderer", "#section-items:not(.ytt-list)", true)
+        || best("ytd-guide-section-renderer", ":scope > #items:not(.ytt-list)", false);
+}
+
+// Start as soon as the sidebar lists the channels, without waiting for the rest of the page to load.
+function yttStart() {
+    let ticks = 0, manager = null, timer = 0, due = Infinity;
+    const later = (ms) => {
+        if (due <= performance.now() + ms) return;
+        clearTimeout(timer);
+        due = performance.now() + ms;
+        timer = setTimeout(check, ms);
+    };
+    const check = () => {
+        due = Infinity;
+        const found = yttFindSubscriptions();
+        if (found && manager) {
+            if (!manager.update(found)) return later(0);
+        }
+        else if (found) {
+            manager = new TabManager(found);
+            // YouTube redraws its list for every small change, such as a new-video dot
+            new MutationObserver(() => later(100)).observe(document.getElementById("guide-content"), { childList: true, subtree: true });
+            return later(0);
+        }
+        // YouTube loads the sidebar only when it is needed, and ignores this request until it is
+        // ready itself, so keep asking.
+        else if (ticks++ % 5 == 0 && !document.querySelector("#guide-content ytd-guide-entry-renderer")) {
+            document.getElementById("guide-button")?.dispatchEvent(new CustomEvent("yt-guide-hover", { bubbles: true }));
+        }
+        later(manager ? 2000 : 100);
+    };
+    check();
+}
 
 Object.nonFunctionKeys = (obj) => {
     return Object.keys(obj).filter((key) => typeof obj[key] != "function")
@@ -67,16 +369,6 @@ class TabManager {
 
             // prevent scrolling
             document.documentElement.style.overflow = "hidden";
-
-            // Close active menus and pages when background is clicked
-            if (!this.backgroundCloseHandler) {
-                this.backgroundCloseHandler = () => {
-                    if (!this.modal || performance.now() < (this.menuDismissAfter || 0)) return;
-                    this.activeMenu?.close();
-                    this.activePage?.close();
-                };
-                content.addEventListener("click", this.backgroundCloseHandler);
-            }
         } else {
             document.getElementById("page-manager").classList.remove("modal");
             // enable scrolling
@@ -90,7 +382,31 @@ class TabManager {
 
     get modal() { return this._modal; }
 
-    constructor() {
+    // Any click outside an open menu or window closes it, and so does Esc. The sidebar ignores the mouse
+    // while a menu is open, so this listens on the whole window.
+    closeOnOutsideClick() {
+        const open = () => [this.activeMenu, this.activePage].filter((item) => item?.isConnected);
+        const outside = (event) => !open().some((item) => event.composedPath().includes(item));
+        const dismiss = (event) => {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            open().forEach((item) => item.close());
+        };
+        let pressedOutside = false; // a drag that starts inside, such as in the color picker, may end outside
+        window.addEventListener("pointerdown", (event) => { pressedOutside = open().length > 0 && outside(event); }, true);
+        window.addEventListener("click", (event) => {
+            if (!event.isTrusted || !pressedOutside || !open().length || !outside(event)) return;
+            pressedOutside = false;
+            // The subscription chooser opens by itself, so a click meant for the page must not close it at once
+            if (this.activePage?.isConnected && performance.now() < (this.menuDismissAfter || 0)) return;
+            dismiss(event);
+        }, true);
+        window.addEventListener("keydown", (event) => {
+            if (event.key == "Escape" && open().length) dismiss(event);
+        }, true);
+    }
+
+    constructor(subscriptions) {
         // If there is data stored under old storage names, migrate it
         if (localStorage.getItem("subscription_links")) {
             let deprecatedBadgeData = JSON.parse(localStorage.getItem("subscription_links"));
@@ -120,10 +436,17 @@ class TabManager {
 
         if (this.version) this.logMessage("info", `Running version ${this.version}`)
 
+        // Backups: an empty configuration is never saved until the backup check has run
+        this.versionChanged = localStorage.getItem("ytt_version") != this.version;
+        this.saveLocked = !yttBackup.hasContent(this.badgeData, this.tabData);
+        yttBackup.start(this);
+
         // Elements
         this.sidePanel = document.getElementById("guide-content");
         this.sidePanelTrack = document.getElementById("guide-inner-content");
-        this.badgeContainer = this.sidePanel.querySelectorAll("#guide-content #items")[1];
+        this.rows = new Map();         // our own sidebar rows, by YouTube's ID
+        this.forgotten = new Set();    // unsubscribed, but possibly still in YouTube's list
+        this.placeList(subscriptions);
         this.badgeHeader = this.createAndConfigureElement("div", { className: "badge-header" });
         this.newTab = this.createAndConfigureElement("span", {
             className: "btn",
@@ -158,9 +481,10 @@ class TabManager {
 
         this.reformatGuide();
         this.initializeTabs();
-        this.initializeBadges();
+        this.update(subscriptions);
         this.initializeFeedImprover();
         this.initializeSubListener();
+        this.closeOnOutsideClick();
         this.addSubscribeWidget();
 
         // Keep YouTube Tabs styling synced with YouTube's current theme.
@@ -193,6 +517,98 @@ class TabManager {
         // Listen for import/export requests
         document.addEventListener('ytt-export', this.exportData.bind(this));
         document.addEventListener('ytt-close-popup', () => { this.activePage?.close(); });
+    }
+
+    // Our tabs live in a list of our own, next to YouTube's, which stays hidden. YouTube redraws its list
+    // completely for every small change, and that used to remove the tabs.
+    placeList(found) {
+        this.host = found.host;
+        this.youtubeList = found.list;
+        this.groupedLayout = found.grouped;
+        if (!this.badgeContainer) {
+            // Same id and classes as YouTube's list, so that its styles apply. It goes after the real one,
+            // because YouTube looks its list up by id.
+            this.badgeContainer = found.list.cloneNode(false);
+            this.badgeContainer.classList.add("ytt-list", "ytt-hidden");
+        }
+        if (found.list.nextElementSibling != this.badgeContainer) found.list.after(this.badgeContainer);
+    }
+
+    // Bring our rows in line with YouTube's list. Creating hundreds of rows takes a while, so it is done
+    // in short slices that do not freeze the page. Returns false if there is more to do.
+    update(found) {
+        const moved = found.host != this.host || !this.badgeContainer.isConnected || !this.badgeHeader.isConnected;
+        if (moved || found.list.nextElementSibling != this.badgeContainer) this.placeList(found);
+        if (moved) this.placeHeader();
+
+        const sample = found.list.querySelector("ytd-guide-entry-renderer");
+        const listed = new Set();
+        const startedAt = performance.now();
+        let complete = true;
+        found.entries.forEach((item) => {
+            listed.add(item.id);
+            if (this.forgotten.has(item.id)) return;
+            let row = this.rows.get(item.id);
+            if (row && row.yttTitle != item.title) { this.dropRow(item.id); row = null; }
+            if (!row) {
+                if (performance.now() - startedAt > 25) { complete = false; return; }
+                row = this.createRow(item, sample);
+                this.rows.set(item.id, row);
+            }
+            const text = JSON.stringify(item.entry);
+            if (row.yttText && row.yttText != text) yttPage(row).data = item.entry;
+            row.yttText = text;
+            row.status = item.status;
+        });
+        if (!complete) return false;
+
+        Array.from(this.rows.keys()).filter((id) => !listed.has(id)).forEach((id) => this.dropRow(id));
+        this.forgotten.forEach((id) => { if (!listed.has(id)) this.forgotten.delete(id); });
+
+        const added = this.rowsAdded;
+        this.rowsAdded = false;
+        if (added) this.initializeBadges();
+        // Swap the lists only when ours is ready
+        found.list.classList.add("ytt-hidden");
+        this.badgeContainer.classList.remove("ytt-hidden");
+        if (added) this.updateGuideScrollbar();
+        this.markActiveRow(sample, added);
+        return true;
+    }
+
+    // YouTube's code draws a row only if it is created and inserted through the page's own objects
+    createRow(item, sample) {
+        const pageRow = yttPage(document).createElement(sample.localName);
+        pageRow.data = item.entry;
+        yttPage(this.badgeContainer).appendChild(pageRow);
+        const row = this.badgeContainer.lastElementChild;
+        for (const { name, value } of Array.from(sample.attributes)) {
+            if (!["id", "style", "hidden", "active", "line-end-style"].includes(name)) row.setAttribute(name, value);
+        }
+        row.yttTitle = item.title;
+        row.yttId = item.id;
+        row.yttChannel = item.channel;
+        this.rowsAdded = true;
+        return row;
+    }
+
+    dropRow(id) {
+        const row = this.rows.get(id);
+        this.rows.delete(id);
+        if (!row) return;
+        row.menu?.close();
+        row.hideActionButton?.();
+        row.remove();
+        this.badges = Array.from(this.badges).filter((badge) => badge != row);
+        this.updateGuideScrollbar();
+    }
+
+    // YouTube tells its own rows which page is open, so that the current channel is highlighted
+    markActiveRow(sample, force) {
+        const active = yttPage(sample).activeEndpoint;
+        if (!force && active === this.activeEndpoint) return;
+        this.activeEndpoint = active;
+        this.rows.forEach((row) => { yttPage(row).activeEndpoint = active; });
     }
 
     logMessage(level, ...msg) {
@@ -231,17 +647,15 @@ class TabManager {
         this.setupGuideScrollbar();
 
         this.setStyle(this.badgeContainer, { position: "relative" });
-        // Move the elements from the 'expanded items' container to the badgeContainer
-        // Will not exist if there is no 'Show more subscriptions' button
-        if (this.badgeContainer.querySelector("#expandable-items")) {
-            moveElementsTo(this.badgeContainer, ...this.badgeContainer.querySelector("#expandable-items").children);
-            this.badgeContainer.getElementsByTagName("ytd-guide-collapsible-entry-renderer")[0].remove(); // Remove the 'expander item' element so that the badgeContainer only contains subscription badges
-        }
-
         // Add widgets to the 'Subscriptions' header
-        this.badgeHeader.appendChild(this.badgeContainer.parentElement.children[0]);
+        if (this.groupedLayout) {
+            // The group's own header also opens and closes it, so leave it in place and add a separate row
+            this.badgeHeader.classList.add("ytt-grouped-header");
+            this.badgeHeader.appendChild(this.createAndConfigureElement("span", { className: "ytt-grouped-title", textContent: "Tabs" }));
+        } else this.badgeHeader.appendChild(this.createAndConfigureElement("span", { className: "ytt-title-slot" }));
         this.badgeHeader.appendChild(this.createAndConfigureElement("span", { className: "badge-header-controls" }));
         this.badgeHeader.controls = this.badgeHeader.lastChild;
+        this.placeHeader();
         this.badgeHeader.text = this.badgeHeader.firstChild;
 
         this.importBtn = this.createAndConfigureElement("span", {
@@ -280,7 +694,14 @@ this.badgeHeader.controls.appendChild(this.importBtn);
 this.badgeHeader.controls.appendChild(this.exportBtn);
 this.badgeHeader.controls.appendChild(this.newTab);
 this.setupHeaderButtonTooltips();
-        this.badgeContainer.parentElement.insertBefore(this.badgeHeader, this.badgeContainer);
+    }
+
+    placeHeader() {
+        const parent = this.badgeContainer.parentElement;
+        if (this.groupedLayout) this.host.classList.add("ytt-group");
+        // YouTube's own title becomes part of our header
+        else if (parent.children[0] != this.badgeHeader) this.badgeHeader.firstChild.replaceWith(parent.children[0]);
+        parent.insertBefore(this.badgeHeader, this.youtubeList); // header, YouTube's hidden list, our list
     }
 
     getGuideScrollMetrics() {
@@ -481,8 +902,10 @@ this.setupHeaderButtonTooltips();
         // Create tabs in ascending order by index
         Object.nonFunctionKeys(this.tabData).sort((keyA, keyB)=>{return this.tabData[keyA].index - this.tabData[keyB].index}).forEach((id)=>{
             let tab = this.tabData[id];
-            this.createTab(tab.name, id, tab.color, tab.hidden).moveToBottom();
+            this.createTab(tab.name, id, tab.color, !yttOpenTabs.ids.has(id)).moveToBottom();
         })
+        // Normally known by now. If not, open the remembered tabs as soon as it is.
+        yttOpenTabs.ready.then(() => this.tabs.forEach((tab) => { if (yttOpenTabs.ids.has(String(tab.id))) tab.setClosed(false); }));
 
         // Insert tab at index
         // ...append tab
@@ -524,7 +947,7 @@ this.setupHeaderButtonTooltips();
                 Object.assign(this.tabData[tab.id], {
                     name: tab.title,
                     color: tab.color,
-                    hidden: tab.closed,
+                    hidden: true,
                     index: this.tabIndex.findIndex((id) => id == tab.id)
                 })
             // If not, add it
@@ -532,7 +955,7 @@ this.setupHeaderButtonTooltips();
                 this.tabData[tab.id] = {
                     name: tab.title,
                     color: tab.color,
-                    hidden: tab.closed,
+                    hidden: true,
                     index: this.tabIndex.findIndex((id) => id == tab.id)
                 }
             }
@@ -542,6 +965,8 @@ this.setupHeaderButtonTooltips();
 
         this.tabData.delete = (tab) => {
             delete this.tabData[tab.id];
+            yttOpenTabs.set(tab.id, false);
+            this.yttDeliberateEmpty = !Object.keys(this.tabData).some(id => this.tabData[id] && typeof this.tabData[id] === "object");
             this.tabs.splice(this.tabs.findIndex((tabItem) => tabItem.id == tab.id), 1);
             this.tabIndex.splice(this.tabIndex.findIndex((idItem) => idItem == tab.id), 1);
                 
@@ -552,17 +977,11 @@ this.setupHeaderButtonTooltips();
     }
 
     initializeBadges() {
-        this.badges = this.badgeContainer.querySelectorAll("ytd-guide-entry-renderer");
+        this.badges = Array.from(this.rows.values()).filter((row) => row.yttChannel || !this.groupedLayout);
         this.badges.forEach((badge)=>{
             if (badge.classList.contains("badge")) return; // Return if we've already initialized this badge
             badge.id = this.getChannelIDFromBadge(badge);
-            badge.icon = badge.querySelector("yt-img-shadow");
             badge.classList.add("badge")
-            switch (badge.getAttribute("line-end-style")) {
-                case "none": badge.status = 0; break;
-                case "dot": badge.status = 1; break;
-                case "badge": badge.status = 2; break;
-            }
 
             // If this badge hasn't been stored yet
             // Create badge data for it
@@ -702,7 +1121,9 @@ this.setupHeaderButtonTooltips();
 
             // ◄ Add badge events ►
             // • Add badge favorite event to icon
-            badge.icon.addEventListener("click", badge.toggleFavorite);
+            badge.addEventListener("click", (e) => {
+                if (e.target.closest?.("yt-img-shadow")) badge.toggleFavorite(e);
+            }, true);
         })
 
         this.sortBadges();
@@ -738,50 +1159,75 @@ this.setupHeaderButtonTooltips();
         }, 1000)
     }
 
+    // background.js reports YouTube's own subscribe / unsubscribe requests, with the channel's ID
     initializeSubListener() {
-        // Handle new sub
-        // Handle removed sub
-        document.addEventListener("yt-subscription-changed", (e) => {
-            let id = this.getChannelIDFromPage();
-            let unsubscribed = Array.from(this.badges).find((badge) => badge.id == id) != undefined;
+        browser.runtime.onMessage.addListener((msg) => {
+            if (msg?.type !== "ytt-subscription") return undefined;
+            msg.channelIds.forEach((channelId) => {
+                if (!msg.subscribed) this.forgetChannel(channelId);
+                else if (msg.here) this.waitForNewBadge(channelId);
+            });
+            // The subscribe button is rebuilt when the status changes, so refresh our widget after a moment
+            if (msg.here) setTimeout(() => this.addSubscribeWidget(), 500);
+            return undefined;
+        });
+    }
 
-            if (unsubscribed) {
-                this.logMessage("info", "Unsubscribed from", id)
-                let oldBadge = Array.from(this.badges).find((badge) => badge.id == id);
-                let oldBadgeIndex = Array.from(this.badges).findIndex((badge) => badge.id == id);
+    // Unsubscribed: remove the row, and forget its tab and favorite so that subscribing again asks where to put it
+    forgetChannel(channelId) {
+        this.forgotten.add(channelId);
+        const badge = this.rows.get(channelId);
+        if (!badge) return;
+        this.logMessage("info", "Unsubscribed from", badge.yttTitle);
+        this.dropRow(channelId);
+        delete this.badgeData[badge.yttTitle];
+        this.save();
+    }
 
-                oldBadge.remove();
-                this.badges.splice(oldBadgeIndex, 1);
-                document.getElementsByClassName('ytt-subscribe-retractor')?.[0]?.remove();
-            } else {
-                this.logMessage("info", "Subscribed to", id)
+    // Subscribed: ask for a tab as soon as YouTube lists the channel
+    waitForNewBadge(channelId) {
+        this.forgotten.delete(channelId);
+        const pageName = this.getChannelIDFromPage();
+        const startedAt = performance.now();
+        const check = () => {
+            const found = yttFindSubscriptions();
+            if (found) this.update(found);
+            const row = this.rows.get(channelId);
+            if (row) this.handleSubscription(this.createPlaceholder(row.yttTitle, row));
+            else if (performance.now() - startedAt < 5000) setTimeout(check, 100);
+            else if (pageName) this.handleSubscription(this.createPlaceholder(pageName));
+            else this.logMessage("warn", "Subscription row did not appear in time", channelId);
+        };
+        check();
+    }
 
-                const startedAt = performance.now();
-                let subsUpdate;
-                const checkForNewBadge = () => {
-                    this.initializeBadges();
-                    let newBadge = Array.from(this.badges).find((badge) => badge.id == id);
-                    if (newBadge) {
-                        subsUpdate?.disconnect();
-                        this.handleSubscription(newBadge);
-                    } else if (performance.now() - startedAt < 5000) {
-                        setTimeout(checkForNewBadge, 100);
-                    } else {
-                        subsUpdate?.disconnect();
-                        this.logMessage("warn", "Subscription row did not appear in time", id);
-                    }
-                };
-                subsUpdate = new MutationObserver(checkForNewBadge);
-                subsUpdate.observe(this.badgeContainer, { childList: true, subtree: true });
-                checkForNewBadge();
+    // Stands in for the channel's row in the chooser. The real row stays in the sidebar, which YouTube may
+    // redraw at any moment, and the choice is saved even if the row is not there yet.
+    createPlaceholder(name, row) {
+        const badge = this.createAndConfigureElement("div", { className: "ytt-placeholder" });
+        let picture = null;
+        try {
+            const thumbnails = yttPage(row)?.data?.thumbnail?.thumbnails;
+            if (thumbnails?.length) picture = String(thumbnails[0].url).replace(/^\/\//, "https://");
+        } catch (e) {}
+        if (picture) {
+            const image = document.createElement("img");
+            image.src = picture;
+            image.alt = "";
+            badge.appendChild(image);
+        }
+        badge.appendChild(this.createAndConfigureElement("span", { textContent: name }));
+        badge.id = name;
+        badge.moveTo = (tabID) => {
+            this.badgeData[name] = this.badgeData[name] || { "tabID": -1, "favorite": false };
+            const channel = Array.from(this.badges).find((item) => item.id == name && item.isConnected);
+            if (channel) channel.moveTo(tabID);
+            else {
+                this.badgeData[name].tabID = tabID;
+                this.save();
             }
-
-            setTimeout(() => {
-                // The subscribe button now resets on Youtube when the subscribe status is changed, so refresh our sub widget
-                // Wait momentarily because refreshing immediately after sub change doesn't work
-                this.addSubscribeWidget();
-            }, 250)
-        })
+        };
+        return badge;
     }
 
     // ACTIONS
@@ -832,11 +1278,19 @@ this.setupHeaderButtonTooltips();
                 else insertAfter(this.tabs[this.tabs.length - 1], specificBadge);
             }
         } else {
-            this.badges.forEach((badge)=>{
-                let tab = this.tabs.find((tab)=>{ return tab.id == this.badgeData[badge.id].tabID }) // Get the tab element that this badge belongs in
-                if (tab) tab.appendChild(badge); // If that tab exists, append the badge to the tab
-                else this.badgeContainer.appendChild(badge); // If not, append the badge to the container
-            })
+            // Every move of a visible row makes the browser lay out the whole list again, which takes
+            // many seconds with hundreds of channels. Hide the list so that happens only once.
+            const display = this.badgeContainer.style.display;
+            this.badgeContainer.style.display = "none";
+            try {
+                const tabsById = new Map(this.tabs.map((tab) => [String(tab.id), tab]));
+                this.badges.forEach((badge) => {
+                    // Into its tab, or loose in the list if it has none
+                    (tabsById.get(String(this.badgeData[badge.id].tabID)) || this.badgeContainer).appendChild(badge);
+                });
+            } finally {
+                this.badgeContainer.style.display = display;
+            }
         }
     }
 
@@ -903,10 +1357,14 @@ this.setupHeaderButtonTooltips();
             }
         }
 
+        newTab.setClosed = (closed) => {
+            newTab.closed = closed;
+            newTab.classList.toggle("closed", closed);
+        }
+
         newTab.toggle = () => {
-            newTab.classList.toggle("closed");
-            newTab.closed = newTab.classList.contains("closed")
-            this.tabData.update(newTab);
+            newTab.setClosed(!newTab.closed);
+            yttOpenTabs.set(newTab.id, !newTab.closed);
         }
 
         // When user click & holds on the header of the tab to reorder
@@ -965,8 +1423,7 @@ this.setupHeaderButtonTooltips();
             this.sidePanelTrack.style.transition = oldTransition;
 
             this.tabs.forEach((tab) => {
-                let closed = this.tabData[tab.id]?.hidden;
-                if (!closed) tab.classList.remove("closed");
+                if (!tab.closed) tab.classList.remove("closed");
                 tab.removeEventListener("mouseenter", tab.grabDropCallback);
                 
                 // Store new tab index
@@ -1083,12 +1540,14 @@ this.setupHeaderButtonTooltips();
 
         // Get included help menu HTML
         let url = chrome.runtime.getURL("help.html");
+        const app = this;
         let xhr = new XMLHttpRequest();
         xhr.open("GET", url);
         xhr.onreadystatechange = function() {
             if (this.readyState!==4) return;
             const parsedHelp = new DOMParser().parseFromString(this.responseText, "text/html");
             popUp.body.replaceChildren(...Array.from(parsedHelp.body.childNodes).map(node => document.importNode(node, true)));
+            yttBackup.renderList(popUp.body.querySelector("#ytt-backup-list"), app);
         };
         xhr.send();
 
@@ -1098,6 +1557,7 @@ this.setupHeaderButtonTooltips();
 
     createNewTab(badge) {
         let newTab = this.createTab("", new Date().getTime(), getRandomColor());
+        yttOpenTabs.set(newTab.id, true);
         this.tabData.insert(newTab, 0);
         if (badge) badge.moveTo(newTab.id);
         this.tabOptions(newTab);
@@ -1112,10 +1572,9 @@ this.setupHeaderButtonTooltips();
         if (!badge) return;
         if (this.modal) this.activeMenu?.close();
         this.modal = true;
-        this.menuDismissAfter = performance.now() + 2500;
         
         // Create and configure menu elements
-        let menu = this.createAndConfigureElement("div", { className: "badge-menu", event: { name: "click", callback: (e)=>{e.stopPropagation()} } });
+        let menu = this.createAndConfigureElement("div", { className: "badge-menu ytt-tab-picker", event: { name: "click", callback: (e)=>{e.stopPropagation()} } });
         menu.head = this.createAndConfigureElement("div", { className: "menu-head" });
         menu.body = this.createAndConfigureElement("div", { className: "menu-body" });
         menu.favorite = this.createAndConfigureElement("button", {className: "badge-menu-btn favorite" + " " + ((this.badgeData[badge.id].favorite) ? "filled" : ""), event: { name: "click", callback: (e)=>{
@@ -1181,7 +1640,6 @@ this.setupHeaderButtonTooltips();
     tabOptions(tab) {
         if (this.modal) this.activeMenu?.close();
         this.modal = true;
-        this.menuDismissAfter = performance.now() + 2500;
         
         // Create and configure menu elements
         let menu = this.createAndConfigureElement("div", { className: "badge-menu", event: { name: "click", callback: (e)=>{e.stopPropagation()} } });
@@ -1241,32 +1699,96 @@ this.setupHeaderButtonTooltips();
         this.modal = true;
         this.menuDismissAfter = performance.now() + 2500;
 
-        let popUp = this.createAndConfigureElement("div", { className: "new-badge-popup ytt-popup", style: { zIndex: "2147483000" } });
-        popUp.exit = this.createAndConfigureElement("button", { className: "exit", type: "button", textContent: "×", title: "Close", event: { name: "click", callback: (e) => { e.preventDefault(); e.stopPropagation(); popUp.close(); } } });
-        popUp.body = this.createAndConfigureElement("div", { className: "popup-body" });
-        popUp.text = this.createAndConfigureElement("p", { className: "ytt-header", textContent: "Where would you like to put this subscription?" });
+        const popUp = this.createAndConfigureElement("div", {
+            className: "new-badge-popup ytt-popup",
+            style: { zIndex: "2147483000" }
+        });
+        const popupBody = this.createAndConfigureElement("div", { className: "popup-body" });
+        const exit = this.createAndConfigureElement("button", {
+            className: "exit", type: "button", textContent: "\u00d7", title: "Close"
+        });
+        const title = this.createAndConfigureElement("p", {
+            className: "ytt-header",
+            textContent: "Where would you like to put this subscription?"
+        });
+        const choices = this.createAndConfigureElement("div", { className: "ytt-subscription-choices" });
+        Object.assign(choices.style, {
+            display: "flex", flexDirection: "column", gap: "8px",
+            maxHeight: "min(45vh, 360px)", overflowY: "auto", marginTop: "14px",
+            pointerEvents: "auto", width: "100%"
+        });
         this.activePage = popUp;
-        
-        // No delayed auto-dismiss: choosing an item or explicitly closing the
-        // popup ends it; an early background click is ignored by the modal handler.
         popUp.close = () => {
+            if (!popUp.isConnected) return;
             popUp.remove();
-            this.activePage = null;
-            this.activeMenu?.close();
+            if (this.activePage === popUp) this.activePage = null;
             this.modal = false;
-        }
-
-        // Clicking badge menu causes this pop-up to close, also removing badge menu
-        // Override needed
-
-        moveElementsTo(popUp, ...[popUp.exit, popUp.body]);
-        moveElementsTo(popUp.body, ...[
-            popUp.text,
+            this.updateGuideScrollbar?.();
+        };
+        exit.addEventListener("click", e => {
+            e.preventDefault(); e.stopPropagation(); popUp.close();
+        });
+        popUp.addEventListener("click", e => e.stopPropagation());
+        const choose = (tabID) => {
+            badge.moveTo(tabID);
+            popUp.close();
+        };
+        const tabKeys = Object.nonFunctionKeys(this.tabData)
+            .sort((a, b) => this.tabData[a].index - this.tabData[b].index);
+        tabKeys.forEach(tabKey => {
+            const tab = this.tabData[tabKey];
+            const button = document.createElement("button");
+            button.type = "button";
+            button.textContent = tab.name || "Untitled tab";
+            Object.assign(button.style, {
+                display: "block", padding: "10px 12px", width: "100%",
+                textAlign: "left", cursor: "pointer", boxSizing: "border-box",
+                borderRadius: "7px", border: "1px solid #777",
+                borderLeft: `6px solid ${tab.color || "#777"}`,
+                background: "#282828", color: "#fff", fontSize: "14px",
+                pointerEvents: "auto"
+            });
+            button.addEventListener("click", e => {
+                e.preventDefault(); e.stopPropagation(); choose(tabKey);
+            });
+            choices.appendChild(button);
+        });
+        const unassigned = document.createElement("button");
+        unassigned.type = "button";
+        unassigned.textContent = "No Tab / Unassigned";
+        Object.assign(unassigned.style, {
+            display: "block", width: "100%", padding: "10px 12px",
+            textAlign: "left", cursor: "pointer", borderRadius: "7px",
+            border: "1px solid #777", background: "#282828", color: "#fff",
+            pointerEvents: "auto"
+        });
+        unassigned.addEventListener("click", e => {
+            e.preventDefault(); e.stopPropagation(); choose(-1);
+        });
+        choices.appendChild(unassigned);
+        const createButton = document.createElement("button");
+        createButton.type = "button";
+        createButton.textContent = "+ Create New Tab";
+        Object.assign(createButton.style, {
+            display: "block", width: "100%", padding: "10px 12px",
+            textAlign: "left", cursor: "pointer", borderRadius: "7px",
+            border: "1px solid #777", background: "#282828", color: "#fff",
+            pointerEvents: "auto"
+        });
+        createButton.addEventListener("click", e => {
+            e.preventDefault(); e.stopPropagation();
+            popUp.close();
+            this.createNewTab(badge);
+        });
+        choices.appendChild(createButton);
+        moveElementsTo(popUp, ...[exit, popupBody]);
+        moveElementsTo(popupBody, ...[
+            title,
             this.createAndConfigureElement("div", { className: "ruler" }),
-            badge
+            badge,
+            choices
         ]);
-        document.body.append(popUp);
-
+        document.body.appendChild(popUp);
     }
 
     // finds the '(un)subscribe' button on the page and adds the hover widget
@@ -1281,13 +1803,15 @@ this.setupHeaderButtonTooltips();
             || window.location.href.includes("/user/")
             || window.location.href.includes("/@")
         ) { // If we are on a channel page
-            subscribeBtn = document.querySelector("#subscribe-button");
+            // Channel pages can list other channels too, each with its own subscribe button
+            subscribeBtn = document.querySelector("#channel-header #subscribe-button, yt-page-header-view-model #subscribe-button");
         }
 
         if (!retry && !subscribeBtn) { setTimeout(this.addSubscribeWidget.bind(this, true), 500); return; }
         else if (retry && !subscribeBtn) return;
 
         let targetChannel = this.getChannelIDFromPage();
+        if (!targetChannel) return;
         let tab = this.tabData[this.badgeData[targetChannel]?.tabID]
         let subscribed = subscribeBtn.querySelector(".yt-core-attributed-string")?.textContent.includes('Subscribed')
 
@@ -1322,23 +1846,17 @@ this.setupHeaderButtonTooltips();
 
     // ▲ HELPER FUNCTIONS ▲
 
+    // The channel name shown on a video or channel page, or null
     getChannelIDFromPage() {
-        // Some creators can have their id directly after Youtube.com. Detect that
-        let alternative = window.location.href.match(/\.com(.*)/gm)[0]; alternative = alternative.substring(5);
-        if (alternative.includes("/")) alternative = null;
-
-        if (window.location.href.includes("watch?")) { // If we are on a video page
-            let id = document.querySelector("#upload-info[class*='style-scope']").querySelector("a").textContent.trim();
-            return id;
-        } else if (window.location.href.includes("https://www.youtube.com/channel/") || window.location.href.includes("https://www.youtube.com/c/") || alternative) { // If we are on a channel page
-            let id = document.getElementById("inner-header-container").querySelector("#text").textContent.trim();
-            return id;
-        }
+        const path = window.location.pathname;
+        const visible = (selector) => Array.from(document.querySelectorAll(selector)).filter((e) => e.offsetParent).map((e) => e.textContent.trim()).find(Boolean) || null;
+        if (path == "/watch") return visible("ytd-video-owner-renderer #upload-info a");
+        if (/^\/(@|channel\/|c\/|user\/)/.test(path)) return visible("yt-page-header-view-model h1") || visible("#inner-header-container #text");
+        return null;
     }
 
     getChannelIDFromBadge(badge) {
-        let channel = badge.querySelector('#endpoint').title;
-        return channel; // channel IDs are either custom channel names or auto-generated IDs. I.e, they are inconsistent and can no longer be used
+        return badge.yttTitle; // tabs are saved by channel name
     }
 
     isInViewport(elem) {
@@ -1495,8 +2013,13 @@ this.setupHeaderButtonTooltips();
     }
 
     save() {
+        if (this.saveLocked) {
+            this.logMessage("info", "Save skipped: checking for a backup first");
+            return;
+        }
         localStorage.setItem("ytt-badges", JSON.stringify(this.badgeData));
         localStorage.setItem("ytt-tabs", JSON.stringify(this.tabData));
+        yttBackup.afterSave(this);
     }
 
     async exportData() {
@@ -1652,6 +2175,7 @@ this.setupHeaderButtonTooltips();
             this.badgeData = cleanedBadges;
             this.tabData = cleanedTabs;
 
+            this.saveLocked = false;
             this.save();
 
             alert("Import successful ✅");
@@ -1780,3 +2304,5 @@ function appendChildren(parent, children) {
         parent.appendChild(children[index])
     }
 }
+
+yttStart();
